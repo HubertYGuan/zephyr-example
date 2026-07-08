@@ -58,6 +58,12 @@
 #include <cups/dir.h>
 #include "testpappl.h"
 #include "test.h"
+#ifdef __zephyr__
+#  include <zephyr/posix/unistd.h>
+#else
+#  include <unistd.h>
+#endif
+#include "mainloop.h"   // Zephyr shell hooks
 #include <stdlib.h>
 #include <limits.h>
 
@@ -112,11 +118,7 @@ static inline char *win32_realpath(const char *relpath, char *abspath)
 }
 #endif // _WIN32
 
-#define realpath(x, y) y
-#define popen(x, y) NULL
-#define pclose(x) 0
-#define cupsAddDest(x,y,z,w) 0
-#define cupsGetDest(x,y,z,w) NULL
+
 
 
 
@@ -222,6 +224,76 @@ static bool	timer_cb(pappl_system_t *system, _pappl_testdata_t *data);
 static int	usage(int status);
 
 
+#ifdef __zephyr__
+#include <zephyr/kernel.h>
+
+static K_THREAD_STACK_DEFINE(save_thread_stack, 16384);
+static struct k_thread save_thread_data;
+static struct k_sem save_sem;
+static bool save_sem_inited = false;
+static bool save_result = false;
+
+static void save_thread_entry(void *p1, void *p2, void *p3)
+{
+  pappl_system_t *system = (pappl_system_t *)p1;
+  const char *filename = (const char *)p2;
+  (void)p3;
+
+  printk("[pappl] save_thread_entry starting for file: %s...\n", filename);
+  save_result = papplSystemSaveState(system, filename);
+  printk("[pappl] save_thread_entry finished with status: %d\n", save_result);
+
+  k_sem_give(&save_sem);
+}
+
+static bool safe_save_callback(
+    pappl_system_t *system,
+    void           *data)
+{
+  const char *filename = (const char *)data;
+
+  printk("[pappl] safe_save_callback called (filename='%s') from thread %p\n", filename, (void *)k_current_get());
+
+  if (!save_sem_inited)
+  {
+    k_sem_init(&save_sem, 0, 1);
+    save_sem_inited = true;
+  }
+
+  // Create a helper thread in internal SRAM (DRAM) with high priority
+  k_thread_create(&save_thread_data, save_thread_stack,
+                  K_THREAD_STACK_SIZEOF(save_thread_stack),
+                  save_thread_entry, system, (void *)filename, NULL,
+                  K_PRIO_PREEMPT(1), 0, K_NO_WAIT);
+
+  // Block the calling thread (which is using PSRAM stack) until saving completes
+  k_sem_take(&save_sem, K_FOREVER);
+  printk("[pappl] safe_save_callback returning to client thread: status=%d\n", save_result);
+  return (save_result);
+}
+#endif // __zephyr__
+
+
+static void cleanup_directory(const char *path)
+{
+  cups_dir_t *dir;
+  cups_dentry_t *dent;
+  char filename[1024];
+
+  if ((dir = cupsDirOpen(path)) != NULL)
+  {
+    while ((dent = cupsDirRead(dir)) != NULL)
+    {
+      if (dent->filename[0] == '.')
+        continue;
+      snprintf(filename, sizeof(filename), "%s/%s", path, dent->filename);
+      unlink(filename);
+    }
+    cupsDirClose(dir);
+  }
+}
+
+
 //
 // 'main()' - Main entry for test suite.
 //
@@ -229,7 +301,10 @@ static int	usage(int status);
 void *
 testpappl_main(void *p1)
 {
-  char *argv[] = {"-c", "-L", "debug", "-d", "/lfs/testpappl.spool", "-o", "/lfs/testpappl.output", "--no-tls", "-t", "api,client,pwg-raster,infra,idle-shutdown"};
+  cleanup_directory("/lfs/testpappl.spool");
+  cleanup_directory("/lfs/testpappl.output");
+
+  char *argv[] = {"-1", "-c", "-L", "debug", "-d", "/lfs/testpappl.spool", "-o", "/lfs/testpappl.output", "--no-tls", "-p", "631"};
   int argc = sizeof(argv) / sizeof(char *);
   int			i,		// Looping var
 			status = 0;	// Exit status
@@ -789,6 +864,12 @@ testpappl_main(void *p1)
   }
 
   // Clean the log and output directory if necessary
+  if (outdir)
+  {
+    cupsCopyString(outdirname, outdir, sizeof(outdirname));
+    mkdir(outdir, 0777);
+  }
+
   if (clean && log && strcmp(log, "-") && strcmp(log, "syslog"))
     unlink(log);
 
@@ -821,6 +902,11 @@ testpappl_main(void *p1)
 
   // Initialize the system and any printers...
   system = papplSystemCreate(soptions, name ? name : "Test System", port, "_print,_universal", spool, log, level, auth, tls_only);
+
+  // Register the active system so Zephyr Shell commands (USB-CDC) can access it.
+  // Type "pappl status", "pappl printers", etc. in: screen /dev/ttyACM0 115200
+  papplMainloopSetSystem(system);
+
   papplSystemAddListeners(system, NULL);
   papplSystemAddTimerCallback(system, 0, _PAPPL_TIMER_INTERVAL, (pappl_timer_cb_t)timer_cb, &testdata);
   papplSystemSetEventCallback(system, event_cb, (void *)"testpappl");
@@ -832,15 +918,17 @@ testpappl_main(void *p1)
                            "Copyright &copy; 2020-2025 by Michael R Sweet. "
                            "Provided under the terms of the <a href=\"https://www.apache.org/licenses/LICENSE-2.0\">Apache License 2.0</a>.");
   papplSystemSetNetworkCallbacks(system, test_network_get_cb, test_network_set_cb, (void *)"testnetwork");
-  papplSystemSetSaveCallback(system, (pappl_save_cb_t)papplSystemSaveState, (void *)"testpappl.state");
+#ifdef __zephyr__
+  papplSystemSetSaveCallback(system, (pappl_save_cb_t)safe_save_callback, (void *)"/lfs/testpappl.state");
+#else
+  papplSystemSetSaveCallback(system, (pappl_save_cb_t)papplSystemSaveState, (void *)"/lfs/testpappl.state");
+#endif
   papplSystemSetVersions(system, (int)(sizeof(versions) / sizeof(versions[0])), versions);
   papplSystemAddStringsData(system, "/en.strings", "en", "\"/\" = \"This is a localized header for the system home page.\";\n\"/network\" = \"This is a localized header for the network configuration page.\";\n\"/printing\" = \"This is a localized header for all printing defaults pages.\";\n\"/Label_Printer/printing\" = \"This is a localized header for the label printer defaults page.\";\n");
 
-  mkdir(outdir, 0777);
+  httpAssembleURIf(HTTP_URI_CODING_ALL, output_device_uri, sizeof(output_device_uri), "file", NULL, NULL, 0, "%s?ext=pwg", outdir);
 
-  httpAssembleURIf(HTTP_URI_CODING_ALL, output_device_uri, sizeof(output_device_uri), "file", NULL, NULL, 0, "%s?ext=pwg", realpath(outdir, outdirname));
-
-  if (clean || !papplSystemLoadState(system, "testpappl.state"))
+  if (clean || !papplSystemLoadState(system, "/lfs/testpappl.state"))
   {
     papplSystemSetContact(system, &contact);
     papplSystemSetDNSSDName(system, name ? name : "Test System");
@@ -865,17 +953,18 @@ testpappl_main(void *p1)
 	papplPrinterSetGeoLocation(printer, "geo:46.4707,-80.9961");
 	papplPrinterSetLocation(printer, "Test Lab 42");
 	papplPrinterSetOrganization(printer, "Lakeside Robotics");
+	papplPrinterSetMaxPreservedJobs(printer, 1);
       }
     }
     else
     {
-      printer = papplPrinterCreate(system, /* printer_id */0, "Office Printer", "pwg_common-300dpi-600dpi-srgb_8", "MFG:PWG;MDL:Office Printer;", output_device_uri);
+      printer = papplPrinterCreate(system, /* printer_id */0, "Office Printer", "pwg_common-300dpi-600dpi-srgb_8-pdf", "MFG:PWG;MDL:Office Printer;", output_device_uri);
       papplPrinterSetContact(printer, &contact);
       papplPrinterSetDNSSDName(printer, "Office Printer");
       papplPrinterSetGeoLocation(printer, "geo:46.4707,-80.9961");
       papplPrinterSetLocation(printer, "Test Lab 42");
       papplPrinterSetOrganization(printer, "Lakeside Robotics");
-      papplPrinterSetMaxPreservedJobs(printer, 3);
+      papplPrinterSetMaxPreservedJobs(printer, 1);
 
       if (soptions & PAPPL_SOPTIONS_USB_PRINTER)
         papplPrinterSetUSB(printer, usb_vendor_id, usb_product_id, usb_options, usb_storagefile, /*usb_cb*/NULL, /*usb_data*/NULL);
@@ -888,6 +977,7 @@ testpappl_main(void *p1)
 	// Not setting geo-location for label printer to ensure that DNS-SD works without a LOC record...
 	papplPrinterSetLocation(printer, "Test Lab 42");
 	papplPrinterSetOrganization(printer, "Lakeside Robotics");
+	papplPrinterSetMaxPreservedJobs(printer, 1);
       }
     }
   }
@@ -4417,7 +4507,7 @@ test_infra(pappl_system_t *system)	// I - System
     testEnd(false);
 
   testBegin("infra: papplPrinterSetProxy(ptest pointing to itest)");
-  papplPrinterSetProxy(ptest, /*client_id*/NULL, proxy_device_uuid, proxy_name, /*token_url*/NULL, proxy_uri, proxy_uuid);
+  papplPrinterSetProxy(ptest, /*client_id*/NULL, proxy_name, proxy_device_uuid, /*provider_uri*/NULL, /*token_url*/NULL, proxy_uri, proxy_uuid);
   testEnd(true);
 
   // Connect to system...
@@ -5059,7 +5149,7 @@ timer_cb(pappl_system_t    *system,	// I - System
 
   data->timer_count ++;
 
-  papplLog(system, PAPPL_LOGLEVEL_DEBUG, "timer_cb: count=%d", data->timer_count);
+  // papplLog(system, PAPPL_LOGLEVEL_DEBUG, "timer_cb: count=%d", data->timer_count);
 
   return (data->timer_count < _PAPPL_MAX_TIMER_COUNT);
 }

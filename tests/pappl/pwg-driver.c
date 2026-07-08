@@ -9,9 +9,15 @@
 
 #define PWG_DRIVER 1
 #include <pappl/base-private.h>		// For cupsCopyString
+#include <pappl/job-private.h>
 #include "testpappl.h"
 #include <cups/dir.h>
 #include "label-png.h"
+#ifdef __zephyr__
+#  include <zephyr/posix/unistd.h>
+#else
+#  include <unistd.h>
+#endif
 
 
 //
